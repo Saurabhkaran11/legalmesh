@@ -7,7 +7,7 @@ This is a legal research tool, not legal advice. Always consult a licensed attor
 ## How it works
 
 1. A Claude agent classifies the question by legal domain, jurisdiction and key terms.
-2. Four search agents run concurrently. If one source fails, the others continue.
+2. Four search agents run concurrently. Each sends a few short queries, because these search engines match every word in a query, then merges the results. If one source fails, the others continue.
 3. A final Claude agent writes the analysis. It cites only retrieved documents and labels anything from general knowledge.
 
 Progress streams to the page over a WebSocket.
@@ -40,6 +40,18 @@ pip install -r requirements-dev.txt
 python -m backend.main        # then open http://127.0.0.1:8000
 python -m pytest              # needs no API keys
 ```
+
+## Live demo
+
+https://legalmesh.vercel.app
+
+## Deploy to Vercel
+
+```bash
+vercel deploy --prod
+```
+
+`vercel.json` points Vercel at `backend.main:app`. Dependencies come from `requirements.txt`, and no environment variables are needed. Do not add a `pyproject.toml` without a dependency list: Vercel would read it instead of `requirements.txt` and install nothing.
 
 ## Deploy to Render
 

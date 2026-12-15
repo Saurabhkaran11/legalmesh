@@ -15,7 +15,8 @@ CLASSIFIER_PROMPT = """You are a legal domain classifier. Given a user's legal q
 2. **sub_domains**: Up to 3 specific sub-topics within that domain
 3. **jurisdiction_state**: The U.S. state mentioned or implied (2-letter code, e.g., "CA", "TX"). If none mentioned, return "federal"
 4. **key_terms**: 5-8 specific legal terms to search for in statutes and case law
-5. **summary**: A 1-sentence restatement of the legal issue in formal legal language
+5. **search_queries**: Exactly 3 short keyword queries for full-text search of federal regulations, the Federal Register and court opinions. The search engines match every word, so each query must be 2-4 plain words on one aspect of the issue (e.g. "tenant security deposit return"). No section numbers, no state names, no quotation marks. Put the most useful query first.
+6. **summary**: A 1-sentence restatement of the legal issue in formal legal language
 
 Respond ONLY in valid JSON format:
 {
@@ -23,6 +24,7 @@ Respond ONLY in valid JSON format:
     "sub_domains": ["...", "..."],
     "jurisdiction_state": "...",
     "key_terms": ["...", "..."],
+    "search_queries": ["...", "...", "..."],
     "summary": "..."
 }
 """
@@ -53,6 +55,9 @@ async def classify_legal_query(client, query: str) -> dict:
 
     if result.get("domain") not in LEGAL_DOMAINS:
         result["domain"] = "consumer"
+    for field in ("sub_domains", "key_terms", "search_queries"):
+        value = result.get(field)
+        result[field] = [str(item) for item in value if isinstance(item, (str, int, float))] if isinstance(value, list) else []
     state = result.get("jurisdiction_state", "federal")
     if state not in US_STATES and state != "federal":
         result["jurisdiction_state"] = "federal"

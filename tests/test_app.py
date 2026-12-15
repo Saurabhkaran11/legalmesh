@@ -67,6 +67,12 @@ def fakes(monkeypatch):
         seen.append(request)
         if "ecfr" in request.url.host:
             return httpx.Response(200, json={"results": [{"hierarchy": {"title": "12", "section": "1.1"}, "headings": {"section": "Deposit rule"}, "full_text_excerpt": "<strong>deposit</strong> text", "starts_on": "2020-01-01"}]})
+        if request.url.path.endswith("/chat/completions"):
+            chats = [r for r in seen if r.url.path.endswith("/chat/completions")]
+            text = CLASSIFIED if len(chats) == 1 else "<think>private reasoning</think>## Analysis"
+            return httpx.Response(200, json={"choices": [{"message": {"content": text}, "finish_reason": "stop"}]})
+        if request.url.path.endswith("/models"):
+            return httpx.Response(200, json={"data": [{"id": "zeta/model-b"}, {"id": "alpha/model-a"}]})
         if "federalregister" in request.url.host:
             return httpx.Response(200, json={"results": [{"title": "Notice", "document_number": "2026-1", "abstract": "About deposits", "html_url": "https://example.gov", "publication_date": "2026-01-01"}]})
         return httpx.Response(200, json={"results": [{"caseName": "A v. B", "court": "Court", "dateFiled": "2020-01-01", "citation": ["1 U.S. 1"], "opinions": [{"snippet": "Held"}], "absolute_url": "/opinion/1/"}]})
@@ -201,7 +207,7 @@ def test_websocket_reports_bad_input_and_stays_open():
 
 
 def test_keys_are_hidden_from_repr():
-    assert KEY not in repr(llm.Keys(anthropic=KEY))
+    assert KEY not in repr(llm.Keys(api_key=KEY))
 
 
 def test_each_search_query_is_sent_separately_and_repeats_are_dropped(fakes, monkeypatch):
@@ -227,3 +233,115 @@ def test_a_source_still_answers_when_one_of_its_queries_fails(monkeypatch):
     monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: REAL_CLIENT(transport=httpx.MockTransport(respond), **kw))
     result = asyncio.run(searches.search_regulations({"search_queries": ["first", "second"]}))
     assert result["status"] == "success" and [d["citation"] for d in result["documents"]] == ["24 CFR § 880.608"]
+
+
+NVIDIA_KEY = "nvapi-visitorkey1234567890"
+
+
+def nvidia(**extra):
+    return {"query": "My landlord kept my deposit", "provider": "nvidia", "api_key": NVIDIA_KEY, "model": "meta/some-model", **extra}
+
+
+def test_providers_are_listed_for_the_page():
+    listed = {p["id"]: p for p in client.get("/api/providers").json()["providers"]}
+    assert listed["anthropic"]["default_model"] and listed["nvidia"]["key_prefix"] == "nvapi-"
+    assert {"openai", "google", "groq", "openrouter"} <= set(listed)
+
+
+def test_another_provider_runs_the_whole_pipeline_with_its_own_key(fakes):
+    r = client.post("/api/query", json=nvidia())
+    assert r.status_code == 200
+    data = r.json()
+    assert data["synthesis"] == "## Analysis" and data["classification"]["domain"] == "housing"
+    assert data["provider"] == "NVIDIA" and data["model"] == "meta/some-model"
+    assert FakeClaude.instances == []
+    chats = [req for req in fakes if req.url.path.endswith("/chat/completions")]
+    assert len(chats) == 2 and {req.url.host for req in chats} == {"integrate.api.nvidia.com"}
+    assert all(req.headers["authorization"] == f"Bearer {NVIDIA_KEY}" for req in chats)
+    assert all(NVIDIA_KEY not in str(req.url) for req in fakes)
+    assert all("authorization" not in req.headers for req in fakes if req not in chats)
+    assert NVIDIA_KEY not in r.text
+
+
+def test_the_old_anthropic_key_field_still_works():
+    assert client.post("/api/query", json=query()).status_code == 200
+    assert client.post("/api/query", json={"query": "x", "provider": "anthropic", "api_key": KEY}).status_code == 200
+
+
+@pytest.mark.parametrize("body,text", [
+    (nvidia(provider="somewhere-else"), "provider"),
+    (nvidia(api_key=""), "NVIDIA API key"),
+    (nvidia(api_key="has a space in it"), "NVIDIA API key"),
+    (nvidia(model="bad model\nname"), "model name"),
+    (nvidia(provider="openai", model=""), "Choose a model for OpenAI"),
+])
+def test_bad_provider_key_or_model_is_rejected_before_any_call(fakes, body, text):
+    r = client.post("/api/query", json=body)
+    assert r.status_code == 400 and text in r.json()["error"]
+    assert fakes == [] and FakeClaude.instances == []
+
+
+def test_model_list_uses_the_key_in_a_header_and_sorts_the_names(fakes):
+    r = client.post("/api/models", json={"provider": "nvidia", "api_key": NVIDIA_KEY})
+    assert r.status_code == 200 and r.json() == {"models": ["alpha/model-a", "zeta/model-b"]}
+    assert str(fakes[0].url) == "https://integrate.api.nvidia.com/v1/models"
+    assert fakes[0].headers["authorization"] == f"Bearer {NVIDIA_KEY}"
+
+
+def other_provider_replies(monkeypatch, respond):
+    seen = []
+
+    def record(request):
+        seen.append(request)
+        return respond(request, seen)
+
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: REAL_CLIENT(transport=httpx.MockTransport(record), **kw))
+    return seen
+
+
+@pytest.mark.parametrize("status,code,text", [
+    (401, 401, "rejected that key"),
+    (403, 403, "rejected that key"),
+    (404, 404, "does not have that model"),
+    (429, 429, "rate limit"),
+    (402, 402, "credit"),
+    (500, 502, "Could not"),
+])
+def test_other_provider_errors_are_explained_without_exposing_the_key(monkeypatch, caplog, status, code, text):
+    other_provider_replies(monkeypatch, lambda request, seen: httpx.Response(status, json={"error": f"failed for {NVIDIA_KEY}"}))
+    with caplog.at_level(logging.DEBUG):
+        r = client.post("/api/query", json=nvidia())
+    assert r.status_code == code and text in r.json()["error"]
+    assert NVIDIA_KEY not in r.text and NVIDIA_KEY not in caplog.text
+
+
+def test_a_rejected_token_limit_is_retried_without_one(monkeypatch):
+    def respond(request, seen):
+        if "max_tokens" in request.read().decode():
+            return httpx.Response(400, json={"error": "max_tokens too large"})
+        return httpx.Response(200, json={"choices": [{"message": {"content": "plain answer"}}]})
+
+    seen = other_provider_replies(monkeypatch, respond)
+    answer = asyncio.run(llm.Client(llm.PROVIDERS["nvidia"], NVIDIA_KEY, "meta/some-model").ask("hi", "low", 16000))
+    assert answer == "plain answer" and len(seen) == 2
+
+
+def test_openai_gets_its_own_token_limit_name(monkeypatch):
+    seen = other_provider_replies(monkeypatch, lambda request, seen: httpx.Response(200, json={"choices": [{"message": {"content": "ok"}}]}))
+    asyncio.run(llm.Client(llm.PROVIDERS["openai"], "sk-visitorkey123456", "some-model").ask("hi", "low", 4000))
+    body = seen[0].read().decode()
+    assert '"max_completion_tokens":4000' in body.replace(" ", "") and '"max_tokens"' not in body
+
+
+def test_an_older_claude_model_is_asked_again_without_the_newer_settings(monkeypatch):
+    async def create(self, **kwargs):
+        self.calls.append(kwargs)
+        if "fallbacks" in kwargs:
+            raise error(anthropic.BadRequestError, 400)
+        return Response([Block("text", "older model answer")])
+
+    monkeypatch.setattr(FakeClaude, "create", create)
+    answer = asyncio.run(llm.Client(llm.PROVIDERS["anthropic"], KEY, "claude-older-model").ask("hi", "low", 16000))
+    assert answer == "older model answer"
+    calls = FakeClaude.instances[0].calls
+    assert len(calls) == 2 and "output_config" not in calls[1] and calls[1]["model"] == "claude-older-model"

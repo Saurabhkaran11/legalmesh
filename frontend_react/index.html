@@ -31,12 +31,19 @@
         .keys { margin-top: 14px; display: grid; gap: 10px; }
         .keys label { display: block; font-weight: 600; font-size: 0.9rem; margin-bottom: 4px; }
         .keys input { width: 100%; border: 2px solid #e0e0e0; border-radius: 8px; padding: 10px 12px; font-size: 0.95rem; font-family: inherit; }
-        .keys input:focus { outline: none; border-color: #667eea; }
+        .keys select { width: 100%; border: 2px solid #e0e0e0; border-radius: 8px; padding: 10px 12px; font-size: 0.95rem; font-family: inherit; background: white; }
+        .keys input:focus, .keys select:focus { outline: none; border-color: #667eea; }
+        .model-row { display: grid; grid-template-columns: minmax(0, 220px) minmax(0, 1fr); gap: 10px; }
+        .model-pick { display: flex; gap: 8px; }
+        .model-pick input { flex: 1; min-width: 0; }
+        .load-btn { background: #f0f0f5; border: 1px solid #ccc; border-radius: 8px; padding: 0 14px; font-size: 0.85rem; cursor: pointer; white-space: nowrap; font-family: inherit; }
+        .load-btn:hover { background: #e0e0ea; }
+        .load-btn:disabled { opacity: 0.5; cursor: not-allowed; }
         .keys small { display: block; color: #555; margin-top: 4px; }
         .keys summary { cursor: pointer; font-size: 0.9rem; font-weight: 600; }
         .keys details div { margin-top: 10px; }
         .problem { color: #b42318; font-weight: 600; }
-        @media (max-width: 800px) { .container { padding: 16px; } .header { padding: 24px 16px; } .grid { grid-template-columns: minmax(0, 1fr); } .stats-row { flex-wrap: wrap; } }
+        @media (max-width: 800px) { .container { padding: 16px; } .header { padding: 24px 16px; } .grid { grid-template-columns: minmax(0, 1fr); } .stats-row { flex-wrap: wrap; } .model-row { grid-template-columns: minmax(0, 1fr); } }
 
         .agents-panel { background: white; border-radius: 12px; padding: 20px; box-shadow: 0 2px 12px rgba(0,0,0,0.08); height: fit-content; }
         .agents-panel h3 { margin-bottom: 16px; color: #333; }
@@ -83,10 +90,27 @@
         <div class="search-box">
             <textarea id="queryInput" maxlength="2000" aria-label="Your legal question" placeholder="Describe your legal question in plain English..."></textarea>
             <div class="keys">
+                <div class="model-row">
+                    <div>
+                        <label for="provider">Model provider</label>
+                        <select id="provider" onchange="providerChanged()">
+                            <option value="anthropic">Anthropic</option>
+                        </select>
+                    </div>
+                    <div>
+                        <label for="model">Model</label>
+                        <div class="model-pick">
+                            <input id="model" list="modelList" autocomplete="off" spellcheck="false" value="claude-opus-5-5" placeholder="Model name">
+                            <button class="load-btn" id="loadModelsBtn" type="button" onclick="loadModels()">Load models</button>
+                        </div>
+                        <datalist id="modelList"></datalist>
+                    </div>
+                </div>
                 <div>
-                    <label for="anthropicKey">Your Anthropic API key (required)</label>
-                    <input id="anthropicKey" type="password" autocomplete="off" spellcheck="false" placeholder="sk-ant-...">
-                    <small>Used only for this request and billed to your Anthropic account. It is not saved or logged. <a href="https://console.anthropic.com/settings/keys" target="_blank" rel="noopener">Get a key</a></small>
+                    <label for="apiKey" id="apiKeyLabel">Your Anthropic API key (required)</label>
+                    <input id="apiKey" type="password" autocomplete="off" spellcheck="false" placeholder="sk-ant-..." oninput="keyChanged()">
+                    <small><span id="keyHelp">Used only for this request and billed to your Anthropic account.</span> It is not saved or logged. <a id="keyLink" href="https://console.anthropic.com/settings/keys" target="_blank" rel="noopener">Get a key</a></small>
+                    <small id="modelHelp" aria-live="polite"></small>
                 </div>
                 <details>
                     <summary>Optional keys</summary>
@@ -147,6 +171,69 @@
 
         function setExample(i) { document.getElementById('queryInput').value = EXAMPLES[i]; }
 
+        // Providers come from the server so the page and the API always agree. Anthropic works even if this fails.
+        let PROVIDERS = [{ id: 'anthropic', label: 'Anthropic', default_model: 'claude-opus-5-5', key_prefix: 'sk-ant-', key_url: 'https://console.anthropic.com/settings/keys' }];
+        const $ = (id) => document.getElementById(id);
+        const currentProvider = () => PROVIDERS.find(p => p.id === $('provider').value) || PROVIDERS[0];
+
+        function providerChanged() {
+            const p = currentProvider();
+            $('apiKeyLabel').textContent = `Your ${p.label} API key (required)`;
+            $('apiKey').placeholder = p.key_prefix ? `${p.key_prefix}...` : 'Paste your key';
+            $('keyHelp').textContent = `Used only for this request and billed to your ${p.label} account.`;
+            $('keyLink').href = p.key_url || '#';
+            $('keyLink').hidden = !p.key_url;
+            $('model').value = p.default_model || '';
+            $('model').placeholder = p.default_model ? 'Model name' : 'Load models, or type a model name';
+            $('modelList').replaceChildren();
+            $('modelHelp').textContent = '';
+        }
+
+        // A pasted key picks its provider when the prefix is recognised. The longest prefix wins (sk-or- before sk-).
+        function keyChanged() {
+            const key = $('apiKey').value.trim();
+            const match = PROVIDERS.filter(p => p.key_prefix && key.startsWith(p.key_prefix)).sort((a, b) => b.key_prefix.length - a.key_prefix.length)[0];
+            if (match && match.id !== $('provider').value) {
+                $('provider').value = match.id;
+                providerChanged();
+            }
+        }
+
+        async function loadModels() {
+            const p = currentProvider();
+            const key = $('apiKey').value.trim();
+            if (!key) { $('modelHelp').textContent = `Add your ${p.label} API key first, then load its models.`; return; }
+            const btn = $('loadModelsBtn');
+            btn.disabled = true;
+            $('modelHelp').textContent = 'Loading models...';
+            try {
+                const resp = await fetch('/api/models', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ provider: p.id, api_key: key }),
+                });
+                const data = await resp.json();
+                if (!resp.ok) { $('modelHelp').textContent = data.error || 'Could not load the model list. Type a model name instead.'; return; }
+                $('modelList').replaceChildren(...data.models.map(id => { const o = document.createElement('option'); o.value = id; return o; }));
+                if (!$('model').value && data.models.length) $('model').value = data.models[0];
+                $('modelHelp').textContent = `${data.models.length} models available. Click the model box to choose, or type to filter.`;
+            } catch {
+                $('modelHelp').textContent = 'Could not load the model list. Type a model name instead.';
+            } finally {
+                btn.disabled = false;
+            }
+        }
+
+        fetch('/api/providers').then(r => r.json()).then(data => {
+            if (!Array.isArray(data.providers) || !data.providers.length) return;
+            PROVIDERS = data.providers;
+            const chosen = $('provider').value;
+            $('provider').replaceChildren(...PROVIDERS.map(p => { const o = document.createElement('option'); o.value = p.id; o.textContent = p.label; return o; }));
+            $('provider').value = chosen;
+            if (!$('apiKey').value) providerChanged();
+            keyChanged();
+        }).catch(() => {});
+
         function updateAgent(name, status, detail, elapsed) {
             const el = document.getElementById(`agent-${name}`);
             if (!el) return;
@@ -166,6 +253,11 @@
             p.textContent = message;
             const area = document.getElementById('resultsArea');
             area.replaceChildren(p);
+            // An agent that was mid-run when the problem happened should not keep pulsing.
+            document.querySelectorAll('.agent-item.running').forEach(el => {
+                el.className = 'agent-item error';
+                el.querySelector('.agent-detail').textContent = 'Stopped';
+            });
         }
 
         function finish() {
@@ -194,12 +286,17 @@
 
         function runSearch() {
             const query = document.getElementById('queryInput').value.trim();
-            const anthropicKey = document.getElementById('anthropicKey').value.trim();
+            const provider = currentProvider();
+            const apiKey = $('apiKey').value.trim();
+            const model = $('model').value.trim();
             if (!query) { showProblem('Enter a legal question.'); return; }
-            if (!anthropicKey) { showProblem('Add your Anthropic API key.'); return; }
+            if (!apiKey) { showProblem(`Add your ${provider.label} API key.`); return; }
+            if (!model) { showProblem(`Choose a model for ${provider.label}. Click "Load models" to see the list.`); return; }
             const payload = {
                 query,
-                anthropic_key: anthropicKey,
+                provider: provider.id,
+                api_key: apiKey,
+                model,
                 courtlistener_token: document.getElementById('clToken').value.trim() || null,
                 trustfoundry_key: document.getElementById('tfKey').value.trim() || null,
             };
@@ -258,6 +355,7 @@
                     <strong>Domain:</strong> <code>${esc(cls.domain || 'N/A')}</code> &nbsp;|&nbsp;
                     <strong>Jurisdiction:</strong> <code>${esc(cls.jurisdiction_state || 'N/A')}</code> &nbsp;|&nbsp;
                     <strong>Key Terms:</strong> ${keyTerms}
+                    ${data.model ? `&nbsp;|&nbsp; <strong>Model:</strong> <code>${esc(data.provider)} ${esc(data.model)}</code>` : ''}
                 </div>
                 <h3>📋 Legal Research Analysis</h3>
                 <div class="synthesis">${synthesis}</div>

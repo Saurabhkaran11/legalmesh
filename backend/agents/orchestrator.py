@@ -64,7 +64,7 @@ class AgentOrchestrator:
     async def research(self, query: str, keys: Keys) -> dict:
         """Run the full multi-agent legal research pipeline."""
         self.start_time = time.time()
-        client = make_client(keys.anthropic)
+        client = make_client(keys)
 
         # Step 1: Classify the query
         await self._update_status("classifier", "running", "Classifying legal domain...")
@@ -95,5 +95,7 @@ class AgentOrchestrator:
             "classification": classification,
             "synthesis": synthesis,
             "agent_statuses": self.agent_statuses,
+            "provider": client.provider.label,
+            "model": client.model,
             "total_time_seconds": round(total_time, 2),
         }

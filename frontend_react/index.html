@@ -151,7 +151,6 @@
             const el = document.getElementById(`agent-${name}`);
             if (!el) return;
             el.className = `agent-item ${status}`;
-            const icon = status === 'running' ? '🔄' : status === 'completed' ? '✅' : '❌';
             el.querySelector('.agent-detail').textContent = `${detail} (${elapsed}ms)`;
         }
 
@@ -215,10 +214,13 @@
             document.getElementById('resultsArea').innerHTML = '<div class="loading"><div class="spinner"></div><p>Running multi-agent research. This can take a few minutes.</p></div>';
 
             // Live updates over WebSocket, falling back to a normal request if the connection never opens.
+            // Once the question has been sent, a dropped connection is reported instead of re-run,
+            // so the visitor is never billed twice for one question.
             let settled = false;
+            let sent = false;
             const scheme = location.protocol === 'https:' ? 'wss' : 'ws';
             const ws = new WebSocket(`${scheme}://${location.host}/ws/query`);
-            ws.onopen = () => ws.send(JSON.stringify(payload));
+            ws.onopen = () => { sent = true; ws.send(JSON.stringify(payload)); };
             ws.onmessage = (e) => {
                 const data = JSON.parse(e.data);
                 if (data.type === 'agent_status') {
@@ -230,7 +232,13 @@
                 finish();
                 ws.close();
             };
-            ws.onclose = () => { if (!settled) { settled = true; runRest(payload); } };
+            ws.onclose = () => {
+                if (settled) return;
+                settled = true;
+                if (!sent) { runRest(payload); return; }
+                showProblem('The connection dropped before the research finished. Try again.');
+                finish();
+            };
         }
 
         function renderResults(data) {

@@ -5,3 +5,4 @@ node_modules/
 .venv/
 .claude/
 .pytest_cache/
+.vercel

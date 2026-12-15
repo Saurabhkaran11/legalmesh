@@ -1,5 +1,6 @@
 """Runs with Claude and the data sources faked, so it needs no keys and spends nothing."""
 
+import asyncio
 import logging
 
 import anthropic
@@ -8,7 +9,10 @@ import pytest
 from fastapi.testclient import TestClient
 
 from backend import llm
+from backend.agents import searches
 from backend.main import app
+
+REAL_CLIENT = httpx.AsyncClient
 
 KEY = "sk-ant-visitorkey1234567890abcdefghij"
 client = TestClient(app)
@@ -198,3 +202,28 @@ def test_websocket_reports_bad_input_and_stays_open():
 
 def test_keys_are_hidden_from_repr():
     assert KEY not in repr(llm.Keys(anthropic=KEY))
+
+
+def test_each_search_query_is_sent_separately_and_repeats_are_dropped(fakes, monkeypatch):
+    classified = '{"domain": "housing", "jurisdiction_state": "CA", "key_terms": ["California Civil Code 1950.5"], "search_queries": ["tenant security deposit", "landlord deposit refund", "rental deposit deadline", "ignored fourth"], "summary": "Deposit."}'
+    monkeypatch.setattr("tests.test_app.CLASSIFIED", classified)
+    r = client.post("/api/query", json=query())
+    assert r.status_code == 200
+    ecfr = [req.url.params["query"] for req in fakes if "ecfr" in req.url.host]
+    register = [req.url.params["conditions[term]"] for req in fakes if "federalregister" in req.url.host]
+    wanted = ["landlord deposit refund", "rental deposit deadline", "tenant security deposit"]
+    assert sorted(ecfr) == wanted and sorted(register) == wanted
+    assert all(req.url.params["date"] == "current" for req in fakes if "ecfr" in req.url.host)
+    # Every query returns the same document, so each source contributes it once.
+    assert r.json()["sources_consulted"] == 2
+
+
+def test_a_source_still_answers_when_one_of_its_queries_fails(monkeypatch):
+    def respond(request):
+        if request.url.params["query"] == "first":
+            return httpx.Response(500)
+        return httpx.Response(200, json={"results": [{"hierarchy": {"title": "24", "section": "880.608"}, "headings": {"section": "Security deposits"}}]})
+
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: REAL_CLIENT(transport=httpx.MockTransport(respond), **kw))
+    result = asyncio.run(searches.search_regulations({"search_queries": ["first", "second"]}))
+    assert result["status"] == "success" and [d["citation"] for d in result["documents"]] == ["24 CFR § 880.608"]
